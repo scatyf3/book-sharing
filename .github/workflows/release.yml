@@ -21,7 +21,17 @@ permissions:
   contents: write
 
 jobs:
+  # Create the release once, so the parallel builds don't race to create it.
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes ""
+
   build:
+    needs: release
     strategy:
       fail-fast: false
       matrix:
