@@ -1,0 +1,60 @@
+name: release
+
+# Builds installers and attaches them to the GitHub Release of the tag.
+# - Push a tag like v0.2.0 to build macOS + Windows.
+# - Or run it by hand (Actions → release → Run workflow) for an existing tag,
+#   choosing which platforms to build.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v0.1.0"
+        required: true
+      platforms:
+        description: 'JSON list of runners: ["macos-latest","windows-latest"]'
+        required: true
+        default: '["macos-latest","windows-latest"]'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.platforms || '["macos-latest","windows-latest"]') }}
+    runs-on: ${{ matrix.platform }}
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # One universal .app for both Intel and Apple Silicon Macs.
+          targets: ${{ startsWith(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ env.TAG }}
+          releaseName: ${{ env.TAG }}
+          releaseDraft: false
+          args: ${{ startsWith(matrix.platform, 'macos') && '--target universal-apple-darwin' || '' }}
