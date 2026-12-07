@@ -273,3 +273,24 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .sync-dot { width: 8px; height: 8px; border-radius: 50%; background: #bbb; }
 .sync-dot.on { background: #4caf50; }
 .library-empty .primary-btn { margin: 18px auto 0; }
+
+/* ---- plugins page ---- */
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fresh-token {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff8e1;
+}
+.fresh-token p {
+  margin: 0 0 8px;
+}
+.add-friend > span,
+.add-friend > .check { align-self: center; }
+.add-friend .check input { flex: none; padding: 0; }

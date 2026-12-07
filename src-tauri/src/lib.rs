@@ -1,3 +1,4 @@
+mod api;
 mod db;
 mod net;
 mod sync;
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request, Response};
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 struct AppState {
     db: Arc<Mutex<Connection>>,
@@ -20,6 +21,7 @@ struct AppState {
     /// The local user's id: this device's iroh public key (hex).
     me_id: String,
     sync: Arc<net::SyncService>,
+    api: Arc<api::ApiService>,
 }
 
 impl AppState {
@@ -31,6 +33,11 @@ impl AppState {
     }
     fn book_path(&self, book: &Book) -> PathBuf {
         self.books_dir().join(format!("{}.{}", book.id, book.format))
+    }
+    /// Notes changed locally: sync soon and wake waiting plugins.
+    fn changed(&self) {
+        self.sync.wake();
+        self.api.notify();
     }
 }
 
@@ -245,7 +252,7 @@ fn upsert_annotation(state: State<AppState>, annotation: Annotation) -> CmdResul
     }
     let db = state.db.lock().map_err(err)?;
     db::upsert_annotation(&db, &annotation).map_err(err)?;
-    state.sync.wake();
+    state.changed();
     Ok(())
 }
 
@@ -253,7 +260,7 @@ fn upsert_annotation(state: State<AppState>, annotation: Annotation) -> CmdResul
 fn delete_annotation(state: State<AppState>, book_id: String, id: String) -> CmdResult<()> {
     let db = state.db.lock().map_err(err)?;
     if db::delete_annotation(&db, &book_id, &id, &state.me_id, now_ms()).map_err(err)? {
-        state.sync.wake();
+        state.changed();
         Ok(())
     } else {
         Err("只能删除自己的批注".into())
@@ -301,7 +308,7 @@ fn upsert_reply(state: State<AppState>, reply: Reply) -> CmdResult<()> {
     }
     let db = state.db.lock().map_err(err)?;
     db::upsert_reply(&db, &reply).map_err(err)?;
-    state.sync.wake();
+    state.changed();
     Ok(())
 }
 
@@ -309,7 +316,7 @@ fn upsert_reply(state: State<AppState>, reply: Reply) -> CmdResult<()> {
 fn delete_reply(state: State<AppState>, book_id: String, id: String) -> CmdResult<()> {
     let db = state.db.lock().map_err(err)?;
     if db::delete_reply(&db, &book_id, &id, &state.me_id, now_ms()).map_err(err)? {
-        state.sync.wake();
+        state.changed();
         Ok(())
     } else {
         Err("只能删除自己的回复".into())
@@ -333,7 +340,7 @@ fn set_like(state: State<AppState>, target_id: String, book_id: String, liked: b
         deleted: !liked,
     };
     db::write_like(&db, &like, false).map_err(err)?;
-    state.sync.wake();
+    state.changed();
     Ok(())
 }
 
@@ -498,7 +505,102 @@ fn merge_notes(state: State<AppState>, book_id: String, bundle: NotesBundle) -> 
     )
     .map_err(err)?;
     tx.commit().map_err(err)?;
+    state.api.notify();
     Ok(stats)
+}
+
+// ---- plugin API -----------------------------------------------------------------
+
+fn api_settings(conn: &Connection) -> rusqlite::Result<(bool, u16)> {
+    let enabled = db::get_setting(conn, "api_enabled")?.as_deref() == Some("1");
+    let port = db::get_setting(conn, "api_port")?.and_then(|p| p.parse().ok()).unwrap_or(api::DEFAULT_PORT);
+    Ok((enabled, port))
+}
+
+#[tauri::command]
+fn api_info(state: State<AppState>) -> api::ApiInfo {
+    state.api.info()
+}
+
+#[tauri::command]
+fn set_api(state: State<AppState>, enabled: bool, port: u16) -> CmdResult<api::ApiInfo> {
+    if port < 1024 {
+        return Err("端口需要在 1024 到 65535 之间".into());
+    }
+    {
+        let db = state.db.lock().map_err(err)?;
+        db::set_setting(&db, "api_enabled", if enabled { "1" } else { "0" }).map_err(err)?;
+        db::set_setting(&db, "api_port", &port.to_string()).map_err(err)?;
+    }
+    state.api.apply(enabled, port);
+    Ok(state.api.info())
+}
+
+#[tauri::command]
+fn list_api_tokens(state: State<AppState>) -> CmdResult<Vec<db::PluginToken>> {
+    let db = state.db.lock().map_err(err)?;
+    db::list_tokens(&db).map_err(err)
+}
+
+/// The token itself is returned only here, once; only its hash is kept.
+#[tauri::command]
+fn create_api_token(state: State<AppState>, name: String) -> CmdResult<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 32 {
+        return Err("名称需要 1 到 32 个字".into());
+    }
+    let (token, hash) = api::new_token().map_err(err)?;
+    let db = state.db.lock().map_err(err)?;
+    db::insert_token(&db, &api::new_id().map_err(err)?, name, &hash, now_ms()).map_err(err)?;
+    Ok(token)
+}
+
+#[tauri::command]
+fn revoke_api_token(state: State<AppState>, id: String) -> CmdResult<()> {
+    let db = state.db.lock().map_err(err)?;
+    db::delete_token(&db, &id).map_err(err)
+}
+
+// ---- window & tray ----------------------------------------------------------------
+
+/// Passed by the autostart entry: start in the tray, without a window.
+const MINIMIZED_ARG: &str = "--minimized";
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open = MenuItem::with_id(app, "open", "打开 book-sharing", true, None::<&str>)?;
+    let sync = MenuItem::with_id(app, "sync", "立即同步", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &sync, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("book-sharing")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "sync" => app.state::<AppState>().sync.wake(),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
 }
 
 /// This device's iroh key, created once and kept in the database.
@@ -517,6 +619,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::Builder::new().args([MINIMIZED_ARG]).build())
         .setup(|app| {
             // BOOK_SHARING_DATA_DIR lets a second instance run as another reader (for testing sync).
             let data_dir = match std::env::var_os("BOOK_SHARING_DATA_DIR") {
@@ -528,12 +631,29 @@ pub fn run() {
             let secret = load_or_create_secret(&conn)?;
             let me = db::ensure_me(&conn, &secret.public().to_string(), now_ms())?;
             let relay_url = db::get_setting(&conn, "relay_url")?.filter(|u| !u.is_empty());
+            let (api_enabled, api_port) = api_settings(&conn)?;
             let db = Arc::new(Mutex::new(conn));
             let local = sync::Local { db: db.clone(), me_id: me.id.clone(), now: now_ms };
             let sync = net::SyncService::new(local, secret, relay_url, app.handle().clone());
             sync.start();
-            app.manage(AppState { db, data_dir, me_id: me.id, sync });
+            let api = api::ApiService::new(db.clone(), me.id.clone(), now_ms);
+            api.apply(api_enabled, api_port);
+            app.manage(AppState { db, data_dir, me_id: me.id, sync, api });
+            build_tray(app)?;
+            // The window starts hidden (tauri.conf.json) so a login start stays in the tray.
+            if !std::env::args().any(|a| a == MINIMIZED_ARG) {
+                show_main(app.handle());
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // While plugins rely on the API, closing the window keeps the app in the tray.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<AppState>().api.info().enabled
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             import_book,
@@ -568,6 +688,11 @@ pub fn run() {
             remove_friend,
             sync_now,
             set_relay_url,
+            api_info,
+            set_api,
+            list_api_tokens,
+            create_api_token,
+            revoke_api_token,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -170,4 +170,26 @@ export const api = {
   removeFriend: (id: string) => invoke<void>("remove_friend", { id }),
   syncNow: () => invoke<void>("sync_now"),
   setRelayUrl: (url: string) => invoke<void>("set_relay_url", { url }),
+
+  apiInfo: () => invoke<ApiInfo>("api_info"),
+  setApi: (enabled: boolean, port: number) => invoke<ApiInfo>("set_api", { enabled, port }),
+  listApiTokens: () => invoke<ApiToken[]>("list_api_tokens"),
+  /** The token is shown once; only its hash is kept. */
+  createApiToken: (name: string) => invoke<string>("create_api_token", { name }),
+  revokeApiToken: (id: string) => invoke<void>("revoke_api_token", { id }),
 };
+
+/** The local plugin API (src-tauri/src/api.rs). */
+export interface ApiInfo {
+  enabled: boolean;
+  port: number;
+  listening: boolean;
+  error: string | null;
+}
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  createdAt: number;
+  lastUsedAt: number | null;
+}

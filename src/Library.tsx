@@ -111,6 +111,7 @@ export function Library(props: {
   onMeChange(p: Person): void;
   onOpen(id: string): void;
   onFriends(): void;
+  onPlugins(): void;
 }) {
   const { onOpen } = props;
   const { friends } = useFriends();
@@ -214,6 +215,9 @@ export function Library(props: {
         </button>
         <button className="text-btn friends-btn" onClick={props.onFriends}>
           好友{pending > 0 && <span className="badge">{pending}</span>}
+        </button>
+        <button className="text-btn" onClick={props.onPlugins}>
+          插件
         </button>
         {busy && <span className="muted">{busy}</span>}
         <button className="primary-btn" onClick={pickFiles} disabled={!!busy}>

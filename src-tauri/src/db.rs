@@ -145,6 +145,51 @@ CREATE TABLE friends (
 );
 "#;
 
+/// v5: a local change log for plugins, and the plugins' access tokens.
+///
+/// Triggers record every real change to an annotation or a reply, whichever
+/// path wrote it (commands, bundle import, sync). An upsert names every column
+/// in its SET clause, so the WHEN clauses compare values; caching a local
+/// anchor (`set_local_anchor`) is not a change.
+const SCHEMA_V5: &str = r#"
+CREATE TABLE changes (
+    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind      TEXT NOT NULL,            -- 'annotation' | 'reply'
+    book_id   TEXT NOT NULL,
+    row_id    TEXT NOT NULL,
+    author_id TEXT NOT NULL
+);
+CREATE INDEX changes_author ON changes (author_id, seq);
+
+CREATE TRIGGER annotations_ins AFTER INSERT ON annotations BEGIN
+    INSERT INTO changes (kind, book_id, row_id, author_id) VALUES ('annotation', NEW.book_id, NEW.id, NEW.author_id);
+END;
+CREATE TRIGGER annotations_upd AFTER UPDATE ON annotations
+WHEN NEW.note IS NOT OLD.note OR NEW.color IS NOT OLD.color OR NEW.quote IS NOT OLD.quote
+  OR NEW.deleted IS NOT OLD.deleted BEGIN
+    INSERT INTO changes (kind, book_id, row_id, author_id) VALUES ('annotation', NEW.book_id, NEW.id, NEW.author_id);
+END;
+CREATE TRIGGER replies_ins AFTER INSERT ON replies BEGIN
+    INSERT INTO changes (kind, book_id, row_id, author_id) VALUES ('reply', NEW.book_id, NEW.id, NEW.author_id);
+END;
+CREATE TRIGGER replies_upd AFTER UPDATE ON replies
+WHEN NEW.text IS NOT OLD.text OR NEW.deleted IS NOT OLD.deleted BEGIN
+    INSERT INTO changes (kind, book_id, row_id, author_id) VALUES ('reply', NEW.book_id, NEW.id, NEW.author_id);
+END;
+-- Keep roughly the last 10 000 changes.
+CREATE TRIGGER changes_prune AFTER INSERT ON changes WHEN NEW.seq % 1000 = 0 BEGIN
+    DELETE FROM changes WHERE seq <= NEW.seq - 10000;
+END;
+
+CREATE TABLE plugin_tokens (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,  -- hex sha256 of the token; the token itself is never stored
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Friend {
@@ -261,7 +306,10 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if version < 4 {
         tx.execute_batch(SCHEMA_V4)?;
     }
-    tx.execute_batch("PRAGMA user_version = 4")?;
+    if version < 5 {
+        tx.execute_batch(SCHEMA_V5)?;
+    }
+    tx.execute_batch("PRAGMA user_version = 5")?;
     tx.commit()
 }
 
@@ -639,6 +687,204 @@ pub fn write_like(conn: &Connection, l: &Like, lww: bool) -> rusqlite::Result<us
     )
 }
 
+// ---- plugin views -----------------------------------------------------------
+//
+// What the local plugin API exposes. Only rows the local user wrote; never a
+// friend's comment, name or likes.
+
+/// One of my annotations, without the anchor (a frontend-internal format).
+/// `color` "none" marks a paragraph comment.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteView {
+    pub id: String,
+    pub book_id: String,
+    pub quote: String,
+    pub note: String,
+    pub color: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+}
+
+/// One of my replies. `quote` is the book text the replied-to annotation
+/// highlights, not that annotation's comment (which may be a friend's).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyView {
+    pub id: String,
+    pub annotation_id: String,
+    pub book_id: String,
+    pub text: String,
+    pub quote: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ChangeItem {
+    Annotation(NoteView),
+    Reply(ReplyView),
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub seq: i64,
+    pub book_title: String,
+    pub item: ChangeItem,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToken {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+const NOTE_VIEW_SQL: &str =
+    "SELECT id, book_id, quote, note, color, created_at, updated_at, deleted FROM annotations";
+const REPLY_VIEW_SQL: &str = "SELECT r.id, r.annotation_id, r.book_id, r.text, COALESCE(a.quote, ''),
+            r.created_at, r.updated_at, r.deleted
+     FROM replies r LEFT JOIN annotations a ON a.book_id = r.book_id AND a.id = r.annotation_id";
+
+fn note_view(r: &Row) -> rusqlite::Result<NoteView> {
+    Ok(NoteView {
+        id: r.get(0)?,
+        book_id: r.get(1)?,
+        quote: r.get(2)?,
+        note: r.get(3)?,
+        color: r.get(4)?,
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+        deleted: r.get::<_, i64>(7)? != 0,
+    })
+}
+
+fn reply_view(r: &Row) -> rusqlite::Result<ReplyView> {
+    Ok(ReplyView {
+        id: r.get(0)?,
+        annotation_id: r.get(1)?,
+        book_id: r.get(2)?,
+        text: r.get(3)?,
+        quote: r.get(4)?,
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+        deleted: r.get::<_, i64>(7)? != 0,
+    })
+}
+
+/// My live annotations and replies in a book, oldest first.
+pub fn my_notes(conn: &Connection, book_id: &str, me: &str) -> rusqlite::Result<(Vec<NoteView>, Vec<ReplyView>)> {
+    let notes = conn
+        .prepare(&format!("{NOTE_VIEW_SQL} WHERE book_id = ?1 AND author_id = ?2 AND deleted = 0 ORDER BY created_at"))?
+        .query_map([book_id, me], note_view)?
+        .collect::<rusqlite::Result<_>>()?;
+    let replies = conn
+        .prepare(&format!(
+            "{REPLY_VIEW_SQL} WHERE r.book_id = ?1 AND r.author_id = ?2 AND r.deleted = 0 ORDER BY r.created_at"
+        ))?
+        .query_map([book_id, me], reply_view)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((notes, replies))
+}
+
+/// Per book: how many live annotations and replies I wrote.
+pub fn my_note_counts(conn: &Connection, me: &str) -> rusqlite::Result<std::collections::HashMap<String, (i64, i64)>> {
+    let mut out = std::collections::HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT book_id, SUM(kind = 'a'), SUM(kind = 'r') FROM (
+             SELECT book_id, 'a' AS kind FROM annotations WHERE author_id = ?1 AND deleted = 0
+             UNION ALL
+             SELECT book_id, 'r' FROM replies WHERE author_id = ?1 AND deleted = 0
+         ) GROUP BY book_id",
+    )?;
+    let rows = stmt.query_map([me], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
+    for row in rows {
+        let (book, a, r) = row?;
+        out.insert(book, (a, r));
+    }
+    Ok(out)
+}
+
+/// The newest change number, mine or not: where a new plugin starts reading.
+pub fn latest_change(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM changes", [], |r| r.get(0))
+}
+
+/// My rows that changed after `since`, each once, in their current state
+/// (deleted rows included, so a plugin can take down what it posted).
+/// Returns them with the cursor to pass next time.
+pub fn changes_since(conn: &Connection, me: &str, since: i64, limit: i64) -> rusqlite::Result<(Vec<Change>, i64)> {
+    let mut stmt = conn.prepare(
+        "SELECT MAX(c.seq), c.kind, c.book_id, c.row_id, COALESCE(b.title, '')
+         FROM changes c LEFT JOIN books b ON b.id = c.book_id
+         WHERE c.seq > ?1 AND c.author_id = ?2
+         GROUP BY c.kind, c.book_id, c.row_id ORDER BY 1 LIMIT ?3",
+    )?;
+    let heads = stmt
+        .query_map(params![since, me, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = match heads.last() {
+        Some(h) if heads.len() as i64 == limit => h.0,
+        // Nothing of mine is left: skip over friends' changes too. This also
+        // brings back a cursor from the future (say, after a reinstall).
+        _ => latest_change(conn)?,
+    };
+    let mut out = Vec::with_capacity(heads.len());
+    for (seq, kind, book_id, row_id, book_title) in heads {
+        let item = if kind == "annotation" {
+            conn.query_row(&format!("{NOTE_VIEW_SQL} WHERE book_id = ?1 AND id = ?2"), [&book_id, &row_id], note_view)
+                .optional()?
+                .map(ChangeItem::Annotation)
+        } else {
+            conn.query_row(&format!("{REPLY_VIEW_SQL} WHERE r.book_id = ?1 AND r.id = ?2"), [&book_id, &row_id], reply_view)
+                .optional()?
+                .map(ChangeItem::Reply)
+        };
+        // A row can be gone entirely when its book was removed.
+        if let Some(item) = item {
+            out.push(Change { seq, book_title, item });
+        }
+    }
+    Ok((out, next))
+}
+
+pub fn insert_token(conn: &Connection, id: &str, name: &str, token_hash: &str, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO plugin_tokens (id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name, token_hash, now],
+    )?;
+    Ok(())
+}
+
+pub fn list_tokens(conn: &Connection) -> rusqlite::Result<Vec<PluginToken>> {
+    let mut stmt = conn.prepare("SELECT id, name, created_at, last_used_at FROM plugin_tokens ORDER BY created_at")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PluginToken { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, last_used_at: r.get(3)? })
+    })?;
+    rows.collect()
+}
+
+pub fn delete_token(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM plugin_tokens WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Whether a token (by hash) is valid; records its use.
+pub fn use_token(conn: &Connection, token_hash: &str, now: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE plugin_tokens SET last_used_at = ?2 WHERE token_hash = ?1",
+        params![token_hash, now],
+    )? > 0)
+}
+
 // ---- bundle merge -----------------------------------------------------------
 
 /// Merge rows from another copy of this book's notes. All rows are re-homed to
@@ -815,6 +1061,82 @@ mod tests {
         }
         assert_eq!(list_annotations(&c, "epub-copy", false).unwrap().len(), 1);
         assert_eq!(list_annotations(&c, "pdf-copy", false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn change_log_tracks_real_changes_of_my_rows() {
+        let mut c = mem();
+        insert_book(&c, &book("b")).unwrap();
+        let start = latest_change(&c).unwrap();
+        assert_eq!(start, 0);
+
+        upsert_annotation(&c, &ann("a1", "me", "", 1)).unwrap();
+        upsert_annotation(&c, &ann("f1", "friend", "theirs", 1)).unwrap();
+        let (ch, next) = changes_since(&c, "me", start, 100).unwrap();
+        assert_eq!(ch.len(), 1, "friends' rows are not exposed");
+        assert_eq!(ch[0].book_title, "T");
+        let ChangeItem::Annotation(n) = &ch[0].item else { panic!() };
+        assert_eq!(n.id, "a1");
+        assert_eq!(next, latest_change(&c).unwrap(), "cursor skips friends' changes");
+
+        // Re-saving the same values and caching an anchor are not changes.
+        upsert_annotation(&c, &ann("a1", "me", "", 1)).unwrap();
+        set_local_anchor(&c, "b", "a1", &serde_json::json!({"kind": "none"})).unwrap();
+        assert!(changes_since(&c, "me", next, 100).unwrap().0.is_empty());
+
+        // Two edits and a delete show up once, in the final state.
+        upsert_annotation(&c, &ann("a1", "me", "one", 2)).unwrap();
+        upsert_annotation(&c, &ann("a1", "me", "two", 3)).unwrap();
+        upsert_reply(&c, &Reply {
+            id: "r1".into(), annotation_id: "f1".into(), book_id: "b".into(), author_id: "me".into(),
+            text: "同感".into(), created_at: 4, updated_at: 4, deleted: false,
+        }).unwrap();
+        delete_annotation(&c, "b", "a1", "me", 5).unwrap();
+        let (ch, next2) = changes_since(&c, "me", next, 100).unwrap();
+        assert_eq!(ch.len(), 2);
+        let ChangeItem::Reply(r) = &ch[0].item else { panic!("reply first: {ch:?}") };
+        assert_eq!(r.quote, "hello", "a reply carries the book text, not the friend's comment");
+        let ChangeItem::Annotation(n) = &ch[1].item else { panic!() };
+        assert!(n.deleted && n.note == "two");
+
+        // Paging: a full page hands back the last seq it returned.
+        let (page, cur) = changes_since(&c, "me", next, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(cur, page[0].seq);
+        assert_eq!(changes_since(&c, "me", cur, 1).unwrap().0.len(), 1);
+
+        // Sync merges are logged too (a friend's row here, so it stays hidden).
+        let tx = c.transaction().unwrap();
+        merge(&tx, "b", "me", &[], &[ann("f2", "friend", "x", 9)], &[], &[]).unwrap();
+        tx.commit().unwrap();
+        assert!(latest_change(&c).unwrap() > next2);
+        assert!(changes_since(&c, "me", next2, 100).unwrap().0.is_empty());
+        // A cursor from the future is pulled back.
+        assert_eq!(changes_since(&c, "me", 1_000_000, 100).unwrap().1, latest_change(&c).unwrap());
+    }
+
+    #[test]
+    fn my_notes_and_counts() {
+        let c = mem();
+        upsert_annotation(&c, &ann("a1", "me", "n", 1)).unwrap();
+        upsert_annotation(&c, &ann("a2", "me", "gone", 1)).unwrap();
+        delete_annotation(&c, "b", "a2", "me", 2).unwrap();
+        upsert_annotation(&c, &ann("f1", "friend", "theirs", 1)).unwrap();
+        let (notes, replies) = my_notes(&c, "b", "me").unwrap();
+        assert_eq!(notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["a1"]);
+        assert!(replies.is_empty());
+        assert_eq!(my_note_counts(&c, "me").unwrap().get("b"), Some(&(1, 0)));
+    }
+
+    #[test]
+    fn tokens() {
+        let c = mem();
+        insert_token(&c, "t1", "bot", "hash1", 1).unwrap();
+        assert!(use_token(&c, "hash1", 5).unwrap());
+        assert!(!use_token(&c, "nope", 5).unwrap());
+        assert_eq!(list_tokens(&c).unwrap()[0].last_used_at, Some(5));
+        delete_token(&c, "t1").unwrap();
+        assert!(!use_token(&c, "hash1", 6).unwrap());
     }
 
     #[test]
