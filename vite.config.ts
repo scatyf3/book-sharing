@@ -43,6 +43,10 @@ function pdfjsAssets(): Plugin {
 export default defineConfig(() => ({
   plugins: [react(), pdfjsAssets()],
 
+  // macOS runs the app in the WebKit of the installed OS, which may be old:
+  // compile newer syntax down (polyfills for new built-ins are in src/polyfills.ts).
+  build: { target: ["es2020", "safari14", "chrome105"] },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

@@ -1,0 +1,96 @@
+# Build the app on real Macs, start it, and check that the frontend comes up
+# (the app logs "[startup] ok" or "[startup] failed: <error>").
+# Run from the Actions tab, or by pushing to a ci/mac-smoke* branch.
+name: mac-smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ci/mac-smoke*"]
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Build (debug, no installer)
+        run: npx tauri build --debug --no-bundle
+      - name: System and WebKit versions
+        run: |
+          sw_vers
+          echo "Safari $(defaults read /Applications/Safari.app/Contents/Info.plist CFBundleShortVersionString)"
+      - name: Start the app and check the frontend
+        run: |
+          export BOOK_SHARING_DATA_DIR="$RUNNER_TEMP/bsdata"
+          src-tauri/target/debug/book-sharing > app.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 40); do
+            grep -q "^\[startup\]" app.log && break
+            sleep 1
+          done
+          sleep 3
+          screencapture -x shot.png || echo "screenshot not allowed on this runner"
+          kill $PID || true
+          echo "----- app log -----"
+          cat app.log
+          grep -q "^\[startup\] ok" app.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.os }}
+          path: |
+            app.log
+            shot.png
+          if-no-files-found: ignore
+
+  # The release that showed a blank window on a user's Mac, for comparison.
+  baseline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.1.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npx tauri build --debug --no-bundle
+      - name: Start v0.1.3 and take a screenshot
+        run: |
+          export BOOK_SHARING_DATA_DIR="$RUNNER_TEMP/bsdata"
+          src-tauri/target/debug/book-sharing > app.log 2>&1 &
+          PID=$!
+          sleep 30
+          screencapture -x shot.png || echo "screenshot not allowed on this runner"
+          kill $PID || true
+          cat app.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ matrix.os }}
+          path: |
+            app.log
+            shot.png
+          if-no-files-found: ignore

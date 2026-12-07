@@ -561,6 +561,17 @@ fn revoke_api_token(state: State<AppState>, id: String) -> CmdResult<()> {
     db::delete_token(&db, &id).map_err(err)
 }
 
+/// The frontend says whether it came up, so a blank window on a machine we
+/// cannot see (a user's Mac, a CI runner) still leaves a reason in the log.
+#[tauri::command]
+fn report_startup(ok: bool, detail: String) {
+    if ok {
+        eprintln!("[startup] ok: {detail}");
+    } else {
+        eprintln!("[startup] failed: {detail}");
+    }
+}
+
 // ---- window & tray ----------------------------------------------------------------
 
 /// Passed by the autostart entry: start in the tray, without a window.
@@ -693,6 +704,7 @@ pub fn run() {
             list_api_tokens,
             create_api_token,
             revoke_api_token,
+            report_startup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

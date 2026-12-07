@@ -8,6 +8,29 @@
 
   <body>
     <div id="root"></div>
+    <script>
+      // If the app fails to start, say why instead of showing a blank window.
+      (function () {
+        function show(msg) {
+          var root = document.getElementById("root");
+          if (!root || root.childElementCount) return;
+          var pre = document.createElement("pre");
+          pre.style.cssText = "margin:24px;padding:16px;white-space:pre-wrap;font:13px/1.5 ui-monospace,monospace;background:#fdecea;color:#8a1c12;border-radius:8px";
+          pre.textContent = ["book-sharing 启动失败，请把这段文字截图发给开发者：", msg, navigator.userAgent].join("\n\n");
+          root.appendChild(pre);
+          var t = window.__TAURI_INTERNALS__;
+          if (t) t.invoke("report_startup", { ok: false, detail: msg }).catch(function () {});
+        }
+        window.addEventListener("error", function (e) {
+          show(String((e.error && (e.error.stack || e.error.message)) || e.message));
+        });
+        window.addEventListener("unhandledrejection", function (e) {
+          var r = e.reason;
+          // Only when nothing rendered: later rejections are handled by the app.
+          setTimeout(function () { show(String((r && (r.stack || r.message)) || r)); }, 0);
+        });
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
