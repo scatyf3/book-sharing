@@ -36,6 +36,7 @@ export function Friends(props: { onBack(): void }) {
 
   const pending = friends.filter((f) => f.status === "pending");
   const accepted = friends.filter((f) => f.status === "friend");
+  const listed = friends.filter((f) => f.status === "friend" || f.status === "demo");
 
   const run = async (fn: () => Promise<unknown>) => {
     setError(null);
@@ -166,18 +167,22 @@ export function Friends(props: { onBack(): void }) {
         )}
 
         <section className="card">
-          <h2>好友 {accepted.length ? <span className="muted">{accepted.length}</span> : null}</h2>
-          {accepted.length === 0 ? (
+          <h2>好友 {listed.length ? <span className="muted">{listed.length}</span> : null}</h2>
+          {listed.length === 0 ? (
             <p className="muted">还没有好友</p>
           ) : (
             <ul className="friend-list">
-              {accepted.map((f) => (
+              {listed.map((f) => (
                 <li key={f.id}>
                   <Avatar person={f} id={f.id} />
                   <div className="grow">
-                    <div>{f.name}</div>
+                    <div>
+                      {f.name} {f.status === "demo" && <span className="me-tag">示例</span>}
+                    </div>
                     <div className={`small ${f.lastError ? "warn" : "muted"}`}>
-                      {f.lastError
+                      {f.status === "demo"
+                        ? "使用说明里的示例好友，不会联网同步，可以随时删除"
+                        : f.lastError
                         ? f.lastError
                         : f.lastSyncAt
                           ? `${timeAgo(f.lastSyncAt)}同步过`

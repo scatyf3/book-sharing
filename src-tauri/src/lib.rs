@@ -110,6 +110,53 @@ fn import_book(state: State<AppState>, path: String) -> CmdResult<Book> {
     Ok(book)
 }
 
+// ---- built-in guide with demo notes ----------------------------------------
+
+/// The user guide (built from docs/guide.md by scripts/build-guide.mjs).
+const GUIDE_EPUB: &[u8] = include_bytes!("../demo/guide.epub");
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DemoBook {
+    book: Book,
+    /// False if the guide was already in the library.
+    created: bool,
+}
+
+/// Puts the guide into the library and, the first time, adds the demo friends
+/// whose notes the frontend then merges. Demo friends (ids "demo:...") have
+/// status 'demo' and are never contacted by sync.
+#[tauri::command]
+fn load_demo(state: State<AppState>, friends: Vec<Person>) -> CmdResult<DemoBook> {
+    let id = hex::encode(Sha256::digest(GUIDE_EPUB));
+    let db = state.db.lock().map_err(err)?;
+    if let Some(book) = db::get_book(&db, &id).map_err(err)? {
+        return Ok(DemoBook { book, created: false });
+    }
+    let now = now_ms();
+    let book = Book {
+        id,
+        format: "epub".into(),
+        title: "book-sharing 使用说明".into(),
+        author: "book-sharing".into(),
+        file_name: "book-sharing 使用说明.epub".into(),
+        added_at: now,
+        opened_at: None,
+        location: None,
+        progress: 0.0,
+        has_cover: false,
+    };
+    fs::create_dir_all(state.books_dir()).map_err(err)?;
+    fs::write(state.book_path(&book), GUIDE_EPUB).map_err(err)?;
+    db::insert_book(&db, &book).map_err(err)?;
+    for f in friends.iter().filter(|f| f.id.starts_with("demo:")) {
+        if db::friend_status(&db, &f.id).map_err(err)?.is_none() {
+            db::set_friend(&db, &f.id, "demo", Some(&f.name), now).map_err(err)?;
+        }
+    }
+    Ok(DemoBook { book, created: true })
+}
+
 #[tauri::command]
 fn list_books(state: State<AppState>) -> CmdResult<Vec<Book>> {
     let db = state.db.lock().map_err(err)?;
@@ -490,6 +537,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             import_book,
+            load_demo,
             list_books,
             get_book,
             read_book_file,

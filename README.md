@@ -7,6 +7,8 @@
 - **M2 段评**：段末评论气泡、回复、点赞、整段评论；导出/导入批注包（`.json`），朋友的文件和你的不一样（甚至一个 EPUB 一个 PDF）也会按原文重新定位
 - **M3 P2P 同步**：用分享码加好友，对方通过后自动同步同一本书的批注、回复、点赞和删除；朋友的文件不同也会在打开书时按原文重新定位
 
+使用说明见 [docs/guide.md](docs/guide.md)。应用里点书库右上角的「使用说明」会打开同一份内容：它是一本内置的 EPUB，带两位示例好友（小明、阿青）的划线、段评、回复和点赞。
+
 ## 开发
 
 需要 Node 20+、Rust（rustup）和 Windows 上的 MSVC C++ 生成工具。
@@ -14,7 +16,8 @@
 ```sh
 npm install
 npm run tauri dev       # 启动桌面应用
-npm test                # 前端单元测试（重新定位算法）
+npm test                # 前端单元测试（重新定位算法、示例批注）
+npm run guide           # 改了 docs/guide.md 之后重新生成内置的使用说明 EPUB
 cd src-tauri && cargo test   # 数据库、迁移和合并的单元测试
 ```
 
@@ -32,6 +35,8 @@ cd src-tauri && cargo test   # 数据库、迁移和合并的单元测试
 | `src/reader/ThreadPanel.tsx` | 段评面板：评论、回复、点赞 |
 | `src-tauri/src/sync.rs` | 同步协议：握手、好友校验、按书交换各自写的记录 |
 | `src-tauri/src/net.rs` | iroh 网络端点、分享码、后台定时同步 |
+| `docs/guide.md`、`scripts/build-guide.mjs` | 使用说明正文，以及把它打包成 `src-tauri/demo/guide.epub` 的脚本（输出固定，书的 id 不会无故变化） |
+| `src/lib/demo.ts` | 示例好友和示例批注。批注只存原文，打开书时自动定位；测试会检查每段原文都能在说明里找到 |
 | `src/Friends.tsx` | 好友页：分享码、加好友、好友请求、同步状态、中继设置 |
 
 ### 批注包与合并规则

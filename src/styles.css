@@ -272,3 +272,4 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .friend-list .avatar { width: 32px; height: 32px; font-size: 15px; }
 .sync-dot { width: 8px; height: 8px; border-radius: 50%; background: #bbb; }
 .sync-dot.on { background: #4caf50; }
+.library-empty .primary-btn { margin: 18px auto 0; }

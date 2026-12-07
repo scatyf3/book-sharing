@@ -105,7 +105,8 @@ export interface NotesBundle {
 export interface Friend {
   id: string; // their device key (hex)
   name: string;
-  status: "friend" | "pending" | "blocked";
+  /** "demo" = a built-in example friend; never contacted. */
+  status: "friend" | "pending" | "blocked" | "demo";
   addedAt: number;
   lastSyncAt: number | null;
   lastError: string | null;
@@ -158,6 +159,7 @@ export const api = {
   exportNotes: (bookId: string, path: string) => invoke<number>("export_notes", { bookId, path }),
   readNotesBundle: (path: string) => invoke<NotesBundle>("read_notes_bundle", { path }),
   mergeNotes: (bookId: string, bundle: NotesBundle) => invoke<MergeStats>("merge_notes", { bookId, bundle }),
+  loadDemo: (friends: Person[]) => invoke<{ book: Book; created: boolean }>("load_demo", { friends }),
   setLocalAnchor: (bookId: string, id: string, anchor: Anchor) =>
     invoke<void>("set_local_anchor", { bookId, id, anchor }),
 

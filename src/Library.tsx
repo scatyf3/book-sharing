@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, type Book, type Person } from "./lib/api";
 import { extractMeta } from "./lib/metadata";
 import { useFriends } from "./Friends";
+import { DEMO_PEOPLE, demoBundle } from "./lib/demo";
 
 function Cover({ book }: { book: Book }) {
   const [url, setUrl] = useState<string | null>(null);
@@ -175,6 +176,20 @@ export function Library(props: {
     };
   }, [importPaths]);
 
+  /** The guide is a book with demo notes from two example friends. */
+  const openGuide = async () => {
+    setBusy("正在打开使用说明…");
+    try {
+      const { book, created } = await api.loadDemo(DEMO_PEOPLE);
+      if (created) await api.mergeNotes(book.id, demoBundle(book));
+      onOpen(book.id);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const remove = async (book: Book) => {
     const ok = await ask(`从书库删除《${book.title}》？\n这本书的划线和批注也会一起删除。`, {
       title: "删除书籍",
@@ -194,6 +209,9 @@ export function Library(props: {
         <span className="muted">{books.length ? `${books.length} 本` : ""}</span>
         <span className="grow" />
         {props.me && <Profile me={props.me} onChange={props.onMeChange} />}
+        <button className="text-btn" onClick={openGuide} disabled={!!busy}>
+          使用说明
+        </button>
         <button className="text-btn friends-btn" onClick={props.onFriends}>
           好友{pending > 0 && <span className="badge">{pending}</span>}
         </button>
@@ -213,6 +231,9 @@ export function Library(props: {
         <div className="library-empty">
           <p>书库还是空的</p>
           <p className="muted">点击右上角导入，或把 .epub / .pdf 文件拖进窗口</p>
+          <button className="primary-btn" onClick={openGuide} disabled={!!busy}>
+            先看看使用说明（带示例批注）
+          </button>
         </div>
       ) : (
         <ul className="book-grid">
