@@ -42,6 +42,8 @@ function pdfjsAssets(): Plugin {
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react(), pdfjsAssets()],
+  // The pdf.js worker is an ES module (src/lib/pdf.worker.ts).
+  worker: { format: "es" as const },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
